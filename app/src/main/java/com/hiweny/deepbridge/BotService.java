@@ -481,7 +481,11 @@ public class BotService extends Service {
         }
     }
 
-    private static final long MERGE_MAX_WAIT_MS = 3000L;
+    /**
+     * 缓冲计时：以「最后一条消息」为起点重新计时（每来一条新消息就重置窗口），
+     * 只要窗口内没有新消息就立即发送；MERGE_MAX_WAIT_MS 只是防止用户长时间连续输入时一直不回复的兜底上限。
+     */
+    private static final long MERGE_MAX_WAIT_MS = 5000L;
 
     private static JSONArray textSeparator() {
         JSONArray a = new JSONArray();
@@ -702,8 +706,16 @@ public class BotService extends Service {
                 outcome.interrupted = po.interrupted;
                 outcome.unsentText = po.unsentText;
 
-                // 历史只记录“用户真正看到的内容”，保证下一轮模型知道哪句没说出口
-                String historyAnswer = (po.interrupted && !po.sentText.isEmpty()) ? po.sentText : answer;
+                // 历史只记录“用户真正看到的内容”，保证下一轮模型知道哪句没说出口。
+                // 一条都没发出时，用一个明确标记占位，避免模型误以为自己已经说完。
+                String historyAnswer;
+                if (!po.interrupted) {
+                    historyAnswer = answer;
+                } else if (po.sentText.isEmpty()) {
+                    historyAnswer = "（这条回复还没发出去就被主人打断了，主人并没有看到）";
+                } else {
+                    historyAnswer = po.sentText;
+                }
                 engine.appendRound(conv, extractText.isEmpty() ? currentMsg : extractText, historyAnswer);
                 engine.save(conv);
 
@@ -813,8 +825,10 @@ public class BotService extends Service {
 
     /**
      * 把一段回复拆成多条并逐条发送。
-     * 节奏按“刚发出的这条有多少字”估算（约 22 字/秒，带抖动），像真人打字一样。
-     * 若 w 非空且其队列里有新消息：已发至少一条后取消剩余分条，并返回未发内容。
+     * 节奏按“刚发出的这条有多少字”估算（约 28 字/秒，带抖动），像真人打字一样。
+     * 若 w 非空且其队列里有新的用户消息：**尚未发出的分条一条都不发**（包括第一条），
+     * 全部作为“没说完的话”留给下一回合——保证微信里的先后顺序和你说话的顺序一致。
+     * 已经发出去的分条无法收回，就不再补发。
      */
     private PushOutcome pushMessages(String uid, String contextToken, String text, Worker w) {
         PushOutcome po = new PushOutcome();
@@ -836,8 +850,8 @@ public class BotService extends Service {
 
         StringBuilder sent = new StringBuilder();
         for (int i = 0; i < flat.size(); i++) {
-            // 已有更新的用户消息：第一条必须发出去（让用户看到回应），其余留给下一回合
-            if (i > 0 && w != null && w.hasPendingConversation()) {
+            // 关键：只要有更新的用户消息在等，就整批不发（i==0 也一样），按顺序并入下一次
+            if (w != null && w.hasPendingConversation()) {
                 po.interrupted = true;
                 StringBuilder rest = new StringBuilder();
                 for (int k = i; k < flat.size(); k++) {
@@ -864,9 +878,9 @@ public class BotService extends Service {
     /** 按上一条的字数睡出“打字感”；期间若有新消息到达则立即结束等待。 */
     private void pacedSleep(String part, Worker w) {
         int chars = part == null ? 0 : part.length();
-        // 约 22 字/秒：240ms 起步 + 45ms/字，下限 280ms、上限 2600ms
-        long base = Math.max(280L, Math.min(2600L, 240L + chars * 45L));
-        long jitter = ThreadLocalRandom.current().nextLong(0L, 220L);
+        // 约 28 字/秒：200ms 起步 + 36ms/字，下限 240ms、上限 2000ms（比 v1.7.0 更紧凑）
+        long base = Math.max(240L, Math.min(2000L, 200L + chars * 36L));
+        long jitter = ThreadLocalRandom.current().nextLong(0L, 150L);
         long end = System.currentTimeMillis() + base + jitter;
         while (true) {
             long remain = end - System.currentTimeMillis();

@@ -1044,9 +1044,9 @@ public class MainActivity extends Activity {
         rHint.setTextSize(11.5f);
         box.addView(rHint);
         final EditText mergeWindow = numberField(String.valueOf(prefs().getInt("merge_window_ms", 900)));
-        box.addView(label("连发消息合并窗口（毫秒，默认 900；0=关闭合并）"));
+        box.addView(label("连发消息合并窗口（毫秒，默认 900；每来一条新消息重新计时；0=关闭合并）"));
         box.addView(mergeWindow);
-        TextView mHint = label("连续快速发来的几条消息会先合并成一次提问再送给 AI，避免一问一答接不上；短句/半句会多等一会儿，完整句子只等约 0.3 秒。AI 分条推送途中你发新消息，会打断剩余分条并由 AI 接着回应。");
+        TextView mHint = label("连续快速发来的几条消息会先合并成一次提问再送给 AI：以最后一条消息为起点重新计时，窗口内没有新消息就立即发送（最长兜底 5 秒）；短句/半句多等一会儿，完整句子只等约 0.3 秒。\n\nAI 正在生成或分条推送时你发了新消息：还没发出去的回复一条都不发，整段并入下一次回答，保证微信里的先后顺序和你说话的顺序一致；已经发出去的分条无法收回，就从那里接上（会出现「我刚说到…」这种自然衔接）。");
         mHint.setTextSize(11.5f);
         box.addView(mHint);
         final CheckBox battery = new CheckBox(this);
@@ -1086,7 +1086,7 @@ public class MainActivity extends Activity {
                             .putString("persona", persona.getText().toString().trim())
                             .putInt("ctx_rounds", Math.max(2, parseInt(ctxRounds, 20)))
                             .putInt("rotate_rounds", Math.max(0, parseInt(rotateRounds, 200)))
-                            .putInt("merge_window_ms", Math.max(0, Math.min(3000, parseInt(mergeWindow, 900))))
+                            .putInt("merge_window_ms", Math.max(0, Math.min(5000, parseInt(mergeWindow, 900))))
                             .apply();
                     toast("已保存");
                 })
