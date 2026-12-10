@@ -27,6 +27,7 @@ import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** 前台服务：长轮询微信消息 -> 构造 Prompt（可带附件）-> 驱动 DeepSeek 网页 -> 回发微信。 */
@@ -57,7 +58,8 @@ public class BotService extends Service {
     private Thread pollThread;
     private PowerManager.WakeLock wakeLock;
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private final Map<String, ExecutorService> userExecutors = new HashMap<>();
+    /** 每用户一个「会话泵」：合并连发消息、生成中可被新消息打断、中断后把未说完的内容回灌给 AI。 */
+    private final Map<String, Worker> workers = new HashMap<>();
     private final ExecutorService maintenanceExec = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "db-maintenance");
         t.setDaemon(true);
@@ -72,6 +74,7 @@ public class BotService extends Service {
     private String usageText() {
         return "🦞 DeepSeek 微信桥 使用帮助\n————————————\n" +
                 "直接发消息即可与 DeepSeek 对话（角色人设 + 长期记忆 + 可选多条消息）。\n" +
+                "连发几条消息会先合并成一次提问；AI 分条回复途中你再发消息，会打断剩余分条并接着说。\n" +
                 "也可以直接发送图片或文件（PDF/Word/Excel/TXT/代码等），会自动上传给 DeepSeek 一起分析。\n" +
                 "指令：\n" +
                 "/帮助 - 本帮助\n/状态 - 查看桥接与记忆状态\n/压缩 - 立即压缩对话记忆\n" +
@@ -213,9 +216,9 @@ public class BotService extends Service {
         if (pollThread != null) pollThread.interrupt();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         maintenanceExec.shutdownNow();
-        synchronized (userExecutors) {
-            for (ExecutorService e : userExecutors.values()) e.shutdownNow();
-            userExecutors.clear();
+        synchronized (workers) {
+            for (Worker w : workers.values()) w.stop();
+            workers.clear();
         }
         // 只有用户主动断开（令牌被清）才彻底停；否则（系统回收）安排重启
         if (intentionalStop) KeepAlive.cancelHeartbeat(this);
@@ -290,22 +293,217 @@ public class BotService extends Service {
         final String uid = msg.optString("from_user_id", "");
         if (uid.isEmpty()) return;
         lastDispatchAt = System.currentTimeMillis();
-        ExecutorService exec;
-        synchronized (userExecutors) {
-            exec = userExecutors.get(uid);
-            if (exec == null) {
-                exec = Executors.newSingleThreadExecutor(r -> {
-                    Thread t = new Thread(r, "user-" + Util.md5(uid).substring(0, 8));
-                    t.setDaemon(true);
-                    return t;
-                });
-                userExecutors.put(uid, exec);
+        lastMsgRecv = lastDispatchAt;
+        msgReceived++;
+        Worker w;
+        synchronized (workers) {
+            w = workers.get(uid);
+            if (w == null) {
+                w = new Worker(uid);
+                workers.put(uid, w);
             }
         }
-        exec.submit(() -> {
-            try { handleUserMessage(msg); }
-            catch (Exception e) { Util.log("处理消息异常(" + uid + "): " + e.getMessage()); }
-        });
+        w.deliver(msg);
+    }
+
+    private Worker workerFor(String uid) {
+        synchronized (workers) { return workers.get(uid); }
+    }
+
+    /** 这些文本走指令分支，立即处理、不参与合并。 */
+    private static boolean isCommandText(String text) {
+        if (text == null) return false;
+        String t = text.trim();
+        if (t.startsWith("/")) return true;
+        String low = t.toLowerCase();
+        return low.equals("帮助") || low.equals("状态") || low.equals("重置") || low.equals("压缩")
+                || low.equals("help") || low.equals("status") || low.equals("reset") || low.equals("compress");
+    }
+
+    /**
+     * 每用户「会话泵」：单线程顺序处理该用户的所有消息。
+     * - 连发短消息：在缓冲窗口内合并成一条 Prompt 发给 AI；
+     * - 生成/分条推送期间又有新消息：取消剩余分条，把“没说完的话”作为上下文交给下一回合。
+     */
+    private final class Worker implements Runnable {
+        final String uid;
+        final MsgQueue queue = new MsgQueue();
+        private boolean started = false;
+        private volatile boolean stopped = false;
+
+        Worker(String uid) { this.uid = uid; }
+
+        void deliver(JSONObject msg) {
+            queue.put(msg);
+            synchronized (this) {
+                if (!started && !stopped && running.get()) {
+                    started = true;
+                    Thread t = new Thread(this, "user-" + Util.md5(uid).substring(0, 8));
+                    t.setDaemon(true);
+                    t.start();
+                }
+            }
+        }
+
+        /** 队列里是否有“新的用户对话”（指令不算），用于决定是否打断正在分条推送的回复。 */
+        boolean hasPendingConversation() {
+            for (JSONObject o : queue.snapshot()) {
+                if (o == null || o.length() == 0) continue;
+                if (!isCommandText(ILinkClient.extractText(o))) return true;
+            }
+            return false;
+        }
+
+        void stop() {
+            stopped = true;
+            queue.put(new JSONObject()); // 唤醒阻塞中的 poll
+        }
+
+        @Override public void run() {
+            try {
+                while (running.get() && !stopped) {
+                    JSONObject first = queue.poll(30000L);
+                    if (first == null) {
+                        synchronized (this) {
+                            if (queue.isEmpty()) { started = false; return; } // 空闲退出，省线程
+                        }
+                        continue;
+                    }
+                    if (first.length() == 0) continue; // 唤醒哨兵
+                    try {
+                        if (isCommandText(ILinkClient.extractText(first))) {
+                            handleUserMessage(first);
+                            continue;
+                        }
+                        JSONObject batch = mergeBatch(first, queue);
+                        String tail = null;
+                        while (running.get() && !stopped) {
+                            TurnOutcome out = runTurn(batch, tail);
+                            if (!out.interrupted) break;
+
+                            JSONObject next = queue.poll(0L);
+                            if (next == null) {
+                                // 保险：没有等到新消息，就把未发完的内容补发，绝不静默丢内容
+                                if (!out.unsentText.isEmpty()) {
+                                    pushMessages(uid, batch.optString("context_token", ""), out.unsentText, null);
+                                }
+                                sendTyping(uid, batch.optString("context_token", ""), false);
+                                break;
+                            }
+                            if (next.length() == 0) { // 唤醒哨兵
+                                if (!out.unsentText.isEmpty()) {
+                                    pushMessages(uid, batch.optString("context_token", ""), out.unsentText, null);
+                                }
+                                sendTyping(uid, batch.optString("context_token", ""), false);
+                                break;
+                            }
+                            if (isCommandText(ILinkClient.extractText(next))) {
+                                // 打断的是指令：先把未说完的话补发，再执行指令
+                                if (!out.unsentText.isEmpty()) {
+                                    pushMessages(uid, batch.optString("context_token", ""), out.unsentText, null);
+                                }
+                                sendTyping(uid, batch.optString("context_token", ""), false);
+                                handleUserMessage(next);
+                                break;
+                            }
+                            // 真正的“被新消息打断”：把没说完的话交给下一回合，接着生成
+                            tail = out.unsentText;
+                            batch = mergeBatch(next, queue);
+                        }
+                    } catch (Exception e) {
+                        Util.log("回合异常(" + uid + "): " + e.getMessage());
+                    }
+                }
+            } finally {
+                synchronized (this) { started = false; }
+            }
+        }
+    }
+
+    /** 合并窗口（毫秒，0=关闭）。 */
+    private long mergeWindowMs() {
+        int v = getSharedPreferences("deepbridge", MODE_PRIVATE).getInt("merge_window_ms", 900);
+        return Math.max(0, Math.min(3000, v));
+    }
+
+    /** 根据当前已收到的文字，决定还要等多久：完整句子等得短，半句等得久。 */
+    private static long windowFor(String text) {
+        String t = text == null ? "" : text.trim();
+        if (t.length() >= 12) return 300L;
+        if (t.isEmpty()) return 600L;
+        char c = t.charAt(t.length() - 1);
+        if ("。！？!?…~～.、，,；;".indexOf(c) >= 0) return 300L;
+        return 900L;
+    }
+
+    /**
+     * 在缓冲窗口内把随后到达的消息并入同一条（文本用换行连接、附件全部保留），
+     * 组装成一条合成的 iLink 消息，后续 extractText / extractRefs 都能直接复用。
+     */
+    private JSONObject mergeBatch(JSONObject first, MsgQueue queue) {
+        final long window = mergeWindowMs();
+        if (window <= 0) return first;
+
+        String uid = first.optString("from_user_id", "");
+        String ctx = first.optString("context_token", "");
+        JSONArray items = new JSONArray();
+        appendItems(items, first.optJSONArray("item_list"));
+
+        String text = ILinkClient.extractText(first);
+        long start = System.currentTimeMillis();
+        long lastAt = start;
+        while (true) {
+            long totalLeft = MERGE_MAX_WAIT_MS - (System.currentTimeMillis() - start);
+            if (totalLeft <= 0) break;
+            long wait = Math.min(windowFor(text) - (System.currentTimeMillis() - lastAt), totalLeft);
+            if (wait <= 0) break;
+            JSONObject next = queue.poll(wait);
+            if (next == null) break;
+            if (next.length() == 0) { queue.putFirst(next); break; } // 关停哨兵，放回
+            if (isCommandText(ILinkClient.extractText(next))) { queue.putFirst(next); break; } // 指令优先，让出
+            appendItems(items, textSeparator());
+            appendItems(items, next.optJSONArray("item_list"));
+            text = text + "\n" + ILinkClient.extractText(next);
+            String nc = next.optString("context_token", "");
+            if (!nc.isEmpty()) ctx = nc;
+            lastAt = System.currentTimeMillis();
+        }
+
+        try {
+            JSONObject merged = new JSONObject();
+            merged.put("from_user_id", uid);
+            merged.put("context_token", ctx);
+            merged.put("message_type", 1);
+            merged.put("item_list", items);
+            return merged;
+        } catch (Exception e) {
+            return first;
+        }
+    }
+
+    private static final long MERGE_MAX_WAIT_MS = 3000L;
+
+    private static JSONArray textSeparator() {
+        JSONArray a = new JSONArray();
+        try {
+            JSONObject it = new JSONObject();
+            it.put("type", 1);
+            JSONObject ti = new JSONObject();
+            ti.put("text", "\n");
+            it.put("text_item", ti);
+            a.put(it);
+        } catch (Exception ignored) {}
+        return a;
+    }
+
+    private static void appendItems(JSONArray dst, JSONArray src) {
+        if (src == null) return;
+        for (int i = 0; i < src.length(); i++) {
+            JSONObject o = src.optJSONObject(i);
+            if (o != null) {
+                try { dst.put(o); } catch (Exception ignored) {}
+            }
+        }
     }
 
     /** 去掉 extractText 产生的占位符，得到用户真正手打的文字。 */
@@ -318,8 +516,6 @@ public class BotService extends Service {
         final String uid = msg.optString("from_user_id");
         final String contextToken = msg.optString("context_token", "");
         final String extractText = ILinkClient.extractText(msg);
-        lastMsgRecv = System.currentTimeMillis();
-        msgReceived++;
         if (contextToken.isEmpty()) {
             lastError = "入站消息缺少 context_token，无法回复";
             Util.log(lastError);
@@ -335,6 +531,12 @@ public class BotService extends Service {
         final ConversationEngine engine = ConversationEngine.get(this);
         final ConversationEngine.Conv conv = engine.get(uid);
         final String cmd = extractText.trim().toLowerCase();
+
+        // 非命令：走对话回合（合并/打断由 Worker 统一调度）
+        if (!isCommandText(extractText)) {
+            runTurn(msg, null);
+            return;
+        }
 
         if (cmd.equals("/帮助") || cmd.equals("/help") || cmd.equals("帮助")) {
             reply(uid, contextToken, usageText());
@@ -409,13 +611,37 @@ public class BotService extends Service {
             return;
         }
 
-        // ---------- 正常对话（可能带附件） ----------
+        // 未识别的指令：按普通对话处理
+        runTurn(msg, null);
+    }
+
+    /* ================= 会话回合：生成 -> 拟人节奏推送 -> 可被打断 ================= */
+
+    /** 一次回合的结果：是否被新消息打断、未发出去的内容。 */
+    private static final class TurnOutcome {
+        boolean interrupted;
+        String unsentText = "";
+    }
+
+    /**
+     * 跑一个完整回合：组装 Prompt（可带“上一轮没说完的内容”）-> DeepSeek 生成 -> 分条推送微信。
+     * 推送过程中若有更新的用户消息到达，取消剩余分条，并把未发出的内容作为下一回合的“未说完”上下文。
+     */
+    private TurnOutcome runTurn(JSONObject msg, String unsaidTail) {
+        final String uid = msg.optString("from_user_id");
+        final String contextToken = msg.optString("context_token", "");
+        final String extractText = ILinkClient.extractText(msg);
+        final TurnOutcome outcome = new TurnOutcome();
+
+        final ConversationEngine engine = ConversationEngine.get(this);
+        final ConversationEngine.Conv conv = engine.get(uid);
+
         sendTyping(uid, contextToken, true);
         setAiStatus("收到消息，处理中…");
         try {
             final String typed = realUserText(extractText);
 
-            // 1) 收集并下载/解密/治理附件
+            // 1) 收集并下载/解密/治理附件（合并消息里的附件会一次性全部带上）
             List<MediaFile> files = new ArrayList<>();
             List<WeChatMedia.Ref> refs = engine.fileTransfer() ? WeChatMedia.extractRefs(msg) : new ArrayList<>();
             List<String> dlErrors = new ArrayList<>();
@@ -442,7 +668,7 @@ public class BotService extends Service {
                 reply(uid, contextToken, isVideo
                         ? "（暂不支持视频消息哦，可以发图片、文件或文字）"
                         : "（没有可发送的文本或附件）");
-                return;
+                return outcome;
             }
 
             // 3) 组装当前消息文案：优先用户手打文字；纯附件则生成说明
@@ -457,7 +683,7 @@ public class BotService extends Service {
                 note.append("，请结合其内容直接回复）");
                 currentMsg = note.toString();
             }
-            String prompt = engine.buildPrompt(conv, currentMsg);
+            String prompt = engine.buildPrompt(conv, currentMsg, unsaidTail);
 
             // 4) 发送（有附件走 attachFile+send，无附件走原路径）
             setAiStatus("DeepSeek 思考生成中…");
@@ -468,32 +694,48 @@ public class BotService extends Service {
             if (result.optBoolean("ok") && !result.optString("content").isEmpty()) {
                 String answer = result.optString("content");
                 boolean recalled = result.optBoolean("recalled");
-                // 历史里用带占位符的原始描述，保持记忆可读
-                engine.appendRound(conv, extractText.isEmpty() ? currentMsg : extractText, answer);
-                engine.save(conv);
                 String out = Util.wechatify(answer);
                 if (recalled) out = "⚠️ 该回复已被 DeepSeek 官方撤回，以下为拦截恢复的内容：\n————————\n" + out;
-                reply(uid, contextToken, out);
-                setAiStatus("已回复微信 ✓");
+
+                // 5) 分条推送：可被新到的消息打断，未发完的留给下一回合
+                PushOutcome po = pushMessages(uid, contextToken, out, workerFor(uid));
+                outcome.interrupted = po.interrupted;
+                outcome.unsentText = po.unsentText;
+
+                // 历史只记录“用户真正看到的内容”，保证下一轮模型知道哪句没说出口
+                String historyAnswer = (po.interrupted && !po.sentText.isEmpty()) ? po.sentText : answer;
+                engine.appendRound(conv, extractText.isEmpty() ? currentMsg : extractText, historyAnswer);
+                engine.save(conv);
+
+                if (po.interrupted) {
+                    setAiStatus("被新消息打断，马上接话…");
+                    Util.log("回复被新消息打断，未发送 " + po.unsentText.length() + " 字，已转入下一回合");
+                } else {
+                    setAiStatus("已回复微信 ✓");
+                }
                 maintenanceExec.submit(() -> postReplyMaintenance(engine, conv, uid));
-                return;
+                return outcome;
             }
-            sendTyping(uid, contextToken, false);
             String err = result.optString("error", "EMPTY");
             Util.log("DeepSeek 失败: " + err);
             reply(uid, contextToken, "⚠️ DeepSeek 回复失败（" + err + "）。请打开 App 检查页面状态后重试。");
+            return outcome;
         } finally {
-            sendTyping(uid, contextToken, false);
+            if (!outcome.interrupted) sendTyping(uid, contextToken, false);
         }
     }
 
     private void postReplyMaintenance(ConversationEngine engine, ConversationEngine.Conv conv, String uid) {
         final long gate = lastDispatchAt; // 触发本次维护的那条消息的派发时间
         try {
+            // 有新的用户对话在等待时完全让路，避免压缩/轮换占用发送通道拖慢对话
+            Worker w = workerFor(uid);
+            if (w != null && w.hasPendingConversation()) { Util.log("有待处理对话，跳过本轮记忆维护"); return; }
             // 1) 滑窗记忆：每攒满 N 轮新对话，就把这一批折叠并与旧总结合并；原始历史不裁剪、窗口不重置、不开新对话。
             int guard = 0;
             while (engine.countToCompress(conv, false) > 0 && guard++ < 30) {
                 if (lastDispatchAt > gate) { Util.log("已有新消息进来，延后记忆折叠"); return; } // 给新消息让路
+                if (w != null && w.hasPendingConversation()) { Util.log("有新对话在等待，延后记忆折叠"); return; }
                 int count = engine.countToCompress(conv, false);
                 conv.lastCompressAttempt = System.currentTimeMillis();
                 int from = conv.summarizedRounds;
@@ -556,27 +798,87 @@ public class BotService extends Service {
         return s.isEmpty() ? "当前没有需要压缩的历史。" : s;
     }
 
+    /* ================= 分条推送（拟人节奏 + 可打断） ================= */
+
+    private static final class PushOutcome {
+        boolean interrupted;
+        String sentText = "";
+        String unsentText = "";
+    }
+
+    /** 命令/提示类回复：不受打断影响。 */
     private void reply(String uid, String contextToken, String text) {
-        List<String> messages;
+        pushMessages(uid, contextToken, text, null);
+    }
+
+    /**
+     * 把一段回复拆成多条并逐条发送。
+     * 节奏按“刚发出的这条有多少字”估算（约 22 字/秒，带抖动），像真人打字一样。
+     * 若 w 非空且其队列里有新消息：已发至少一条后取消剩余分条，并返回未发内容。
+     */
+    private PushOutcome pushMessages(String uid, String contextToken, String text, Worker w) {
+        PushOutcome po = new PushOutcome();
+        List<String> parts;
         if (ConversationEngine.get(this).multiMsg()) {
-            messages = Util.splitMultiMsg(text);
-            if (messages.isEmpty()) messages = Collections.singletonList(text);
+            parts = Util.splitMultiMsg(text);
+            if (parts.isEmpty()) parts = Collections.singletonList(text);
         } else {
-            messages = Collections.singletonList(text);
+            parts = Collections.singletonList(text);
         }
-        for (int i = 0; i < messages.size(); i++) {
-            List<String> chunks = Util.chunkText(messages.get(i), 900);
-            for (int j = 0; j < chunks.size(); j++) {
-                if (!sendWechatText(uid, contextToken, chunks.get(j))) return;
-                if (j < chunks.size() - 1) {
-                    try { Thread.sleep(400L); } catch (InterruptedException e) { return; }
+        // 每条再按 900 字切块（微信长文本保护），并保持原有顺序
+        final List<String> flat = new ArrayList<>();
+        for (String p : parts) {
+            List<String> chunks = Util.chunkText(p, 900);
+            if (chunks.isEmpty()) continue;
+            flat.addAll(chunks);
+        }
+        if (flat.isEmpty()) flat.add(text == null ? "" : text);
+
+        StringBuilder sent = new StringBuilder();
+        for (int i = 0; i < flat.size(); i++) {
+            // 已有更新的用户消息：第一条必须发出去（让用户看到回应），其余留给下一回合
+            if (i > 0 && w != null && w.hasPendingConversation()) {
+                po.interrupted = true;
+                StringBuilder rest = new StringBuilder();
+                for (int k = i; k < flat.size(); k++) {
+                    if (rest.length() > 0) rest.append('\n');
+                    rest.append(flat.get(k));
                 }
+                po.unsentText = rest.toString();
+                break;
             }
-            if (i < messages.size() - 1) {
-                try { Thread.sleep(new Random().nextInt(500) + 600); } catch (InterruptedException e) { return; }
+            String piece = flat.get(i);
+            if (!sendWechatText(uid, contextToken, piece)) {
+                po.unsentText = "";
+                break;
+            }
+            if (sent.length() > 0) sent.append('\n');
+            sent.append(piece);
+            if (i < flat.size() - 1) pacedSleep(piece, w);
+        }
+        po.sentText = sent.toString();
+        if (!po.sentText.isEmpty()) msgReplied++;
+        return po;
+    }
+
+    /** 按上一条的字数睡出“打字感”；期间若有新消息到达则立即结束等待。 */
+    private void pacedSleep(String part, Worker w) {
+        int chars = part == null ? 0 : part.length();
+        // 约 22 字/秒：240ms 起步 + 45ms/字，下限 280ms、上限 2600ms
+        long base = Math.max(280L, Math.min(2600L, 240L + chars * 45L));
+        long jitter = ThreadLocalRandom.current().nextLong(0L, 220L);
+        long end = System.currentTimeMillis() + base + jitter;
+        while (true) {
+            long remain = end - System.currentTimeMillis();
+            if (remain <= 0) return;
+            if (w != null && w.hasPendingConversation()) return; // 用户又说话了：不再继续等
+            try {
+                Thread.sleep(Math.min(80L, remain));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
             }
         }
-        msgReplied++;
     }
 
     private boolean sendWechatText(String uid, String contextToken, String text) {

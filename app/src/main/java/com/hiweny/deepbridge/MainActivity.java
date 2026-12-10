@@ -1043,6 +1043,12 @@ public class MainActivity extends Activity {
         TextView rHint = label("压缩记忆不会开新对话；只有距上次开新对话累计满 R 轮才自动 New chat，以最大限度利用 DeepSeek 官网的上下文窗口。也可用微信「/新对话」或控制台「新建对话」手动开。");
         rHint.setTextSize(11.5f);
         box.addView(rHint);
+        final EditText mergeWindow = numberField(String.valueOf(prefs().getInt("merge_window_ms", 900)));
+        box.addView(label("连发消息合并窗口（毫秒，默认 900；0=关闭合并）"));
+        box.addView(mergeWindow);
+        TextView mHint = label("连续快速发来的几条消息会先合并成一次提问再送给 AI，避免一问一答接不上；短句/半句会多等一会儿，完整句子只等约 0.3 秒。AI 分条推送途中你发新消息，会打断剩余分条并由 AI 接着回应。");
+        mHint.setTextSize(11.5f);
+        box.addView(mHint);
         final CheckBox battery = new CheckBox(this);
         battery.setText("电池优化白名单" + (isIgnoringBattery() ? "（已开启 ✓）" : "（后台保活，强烈建议开启）"));
         battery.setChecked(isIgnoringBattery());
@@ -1080,6 +1086,7 @@ public class MainActivity extends Activity {
                             .putString("persona", persona.getText().toString().trim())
                             .putInt("ctx_rounds", Math.max(2, parseInt(ctxRounds, 20)))
                             .putInt("rotate_rounds", Math.max(0, parseInt(rotateRounds, 200)))
+                            .putInt("merge_window_ms", Math.max(0, Math.min(3000, parseInt(mergeWindow, 900))))
                             .apply();
                     toast("已保存");
                 })

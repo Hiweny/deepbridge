@@ -161,6 +161,14 @@ public class ConversationEngine {
 
     /** 组装发给 DeepSeek 的完整 Prompt：人设 + 时间 + 长期记忆 + 近期窗口 + 当前消息 + 多条规则。 */
     public synchronized String buildPrompt(Conv conv, String currentMsg) {
+        return buildPrompt(conv, currentMsg, null);
+    }
+
+    /**
+     * @param unsaidTail 上一轮被主人打断、还没发出去的回复内容（主人没看到）。
+     *                   作为“未说完的话”提供给模型，让它自然接话，而不是机械复述。
+     */
+    public synchronized String buildPrompt(Conv conv, String currentMsg, String unsaidTail) {
         StringBuilder sb = new StringBuilder();
         sb.append("【系统设定】\n").append(persona()).append("\n\n");
         if (timeInject()) {
@@ -180,6 +188,13 @@ public class ConversationEngine {
                 }
             }
             sb.append('\n');
+        }
+        if (unsaidTail != null && !unsaidTail.trim().isEmpty()) {
+            sb.append("【你上一轮还没发出去的话】（主人并没有看到这些内容，它们不是已发送的消息）\n")
+              .append(unsaidTail.trim()).append("\n\n")
+              .append("【打断说明】主人没等你把上面的话说完，就又发来了新消息。请自然地接着回应主人的新消息：")
+              .append("如果上面没说完的内容仍然相关，就顺着说完或换个更自然的说法；如果已经不需要了，就自然略过。")
+              .append("绝对不要机械复述、也不要逐字重复上面这段话，更不要假装主人已经看过它。\n\n");
         }
         sb.append("【当前消息】\n[主人] ").append(currentMsg).append("\n\n");
         if (multiMsg()) {
